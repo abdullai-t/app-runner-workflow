@@ -1,0 +1,5 @@
+{
+  "MaxConcurrency": 100,
+  "MaxSize": 10,
+  "MinSize": 1
+}

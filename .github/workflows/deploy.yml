@@ -1,0 +1,79 @@
+name: Deploy to App Runner
+
+on:
+  push:
+    branches:
+      - main
+
+env:
+  AWS_REGION: us-east-1                   # set this to your preferred AWS region
+  ECR_REPOSITORY: app-runner-repo           # set this to your Amazon ECR repository name
+  SERVICE_NAME: app-runner-service          # set this to your App Runner service name
+  IMAGE_TAG: ${{ github.sha }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Build and Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v3
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+
+    - name: Register Autoscaling Configuration
+      id: autoscaling
+      run: |
+        # Read config from file
+        MAX_CONCURRENCY=$(jq .MaxConcurrency autoscaling.json)
+        MAX_SIZE=$(jq .MaxSize autoscaling.json)
+        MIN_SIZE=$(jq .MinSize autoscaling.json)
+        
+        # Create autoscaling config
+        ARN=$(aws apprunner create-auto-scaling-configuration \
+          --auto-scaling-configuration-name "${{ env.SERVICE_NAME }}-autoscaling" \
+          --max-concurrency $MAX_CONCURRENCY \
+          --max-size $MAX_SIZE \
+          --min-size $MIN_SIZE \
+          --query 'AutoScalingConfiguration.AutoScalingConfigurationArn' \
+          --output text)
+        
+        echo "AUTOSCALING_ARN=$ARN" >> $GITHUB_ENV
+        echo "Registered Autoscaling Configuration ARN: $ARN"
+
+    - name: Update App Runner Service
+      if: success()
+      run: |
+        # Get the Service ARN
+        SERVICE_ARN=$(aws apprunner list-services --query "ServiceSummaryList[?ServiceName=='${{ env.SERVICE_NAME }}'].ServiceArn" --output text)
+        
+        if [ -z "$SERVICE_ARN" ] || [ "$SERVICE_ARN" == "None" ]; then
+          echo "Service '${{ env.SERVICE_NAME }}' not found. Please create the service manually as a 'Source Code' service."
+          exit 1
+        fi
+
+        echo "Updating service: $SERVICE_ARN with autoscaling: $AUTOSCALING_ARN"
+
+        # Update the service using API configuration (instead of apprunner.yaml) to inject secrets securely.
+        # Ensure you have created a GitHub Connection in App Runner console and added its ARN to secrets.
+        # Secrets:
+        #   APP_RUNNER_CONNECTION_ARN: The ARN of your GitHub connection resource.
+        #   REPO_URL: Your full repository URL (e.g. https://github.com/user/repo).
+        #   DB_URL: Your database connection string.
+        aws apprunner update-service \
+          --service-arn "$SERVICE_ARN" \
+          --source-configuration CodeRepository={ConnectionArn=${{ secrets.APP_RUNNER_CONNECTION_ARN }},RepositoryUrl=${{ secrets.REPO_URL }},SourceCodeVersion={Type=BRANCH,Value=main},CodeConfiguration={ConfigurationSource=API,CodeConfigurationValues={Runtime=NODEJS_18,BuildCommand="npm install",StartCommand="node index.js",Port="3000",RuntimeEnvironmentVariables={DB_URL="${{ secrets.DB_URL }}"}}}} \
+          --auto-scaling-configuration-arn "$AUTOSCALING_ARN"
+
+
+
